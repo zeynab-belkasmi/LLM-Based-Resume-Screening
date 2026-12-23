@@ -5,7 +5,7 @@ convertisseur.py — Extraction PDF et structuration Markdown.
 from io import BytesIO
 from pathlib import Path
 import re
-from typing import List, Dict
+from typing import Dict, List, Optional, Tuple
 
 import pdfplumber
 
@@ -67,9 +67,10 @@ def _clean_page_text(text: str) -> str:
             cleaned.append('')
             continue
 
-        # Les titres de section (lignes courtes en majuscules) restent isolés :
-        # les fusionner ferait disparaître la structure du CV.
-        if _looks_like_header(stripped):
+        # Les titres de section (lignes courtes en majuscules ou mots-clés
+        # connus) restent isolés : les fusionner ferait disparaître la
+        # structure du CV.
+        if _looks_like_header(stripped) or _section_title(stripped):
             if buffer:
                 cleaned.append(buffer)
                 buffer = ''
@@ -136,92 +137,100 @@ def convert_to_markdown(raw_text: str, filename: str) -> Dict[str, str]:
     }
 
 
-def _identify_sections(text: str) -> List[tuple]:
-    """
-    Détecte les sections d'un CV à partir de mots-clés connus (français + anglais).
-    Retourne une liste de tuples (titre_section, contenu_section).
-    """
-    # Classes de caractères [ÉE], [ÈE]… : l'extraction PDF perd souvent les accents.
-    section_patterns = [
-        (r'(?:EXP[ÉE]RIENCES?(?:\s+PRO\w*)?|EMPLOI|WORK EXPERIENCE|PROFESSIONAL EXPERIENCE|EMPLOYMENT|PARCOURS PROFESSIONNEL|CARRI[ÈE]RE)',
+# Titres de section reconnus (français + anglais). Classes [ÉE], [ÈE]… :
+# l'extraction PDF perd souvent les accents. « Licence » et « Diplôme » au
+# singulier n'y figurent pas : ce sont des diplômes précis, pas des titres.
+_SECTION_TITLES = [
+    (re.compile(rf'(?:{keywords})(?!\w)', re.IGNORECASE), display_name)
+    for keywords, display_name in [
+        (r'EXP[ÉE]RIENCES?(?:\s+PRO\w*)?|EMPLOIS?|WORK EXPERIENCE|PROFESSIONAL EXPERIENCE|EMPLOYMENT|PARCOURS PROFESSIONNEL|CARRI[ÈE]RE',
          'Expérience Professionnelle'),
-        (r'(?:FORMATIONS?|[ÉE]DUCATION|EDUCATION|DIPL[ÔO]MES?|DIPLOMAS?|STUDIES|ACADEMIC|PARCOURS ACAD[ÉE]MIQUE|CURSUS|SCOLARIT[ÉE])',
+        (r'FORMATIONS?|[ÉE]DUCATION|DIPL[ÔO]MES|DIPLOMAS|STUDIES|ACADEMIC|PARCOURS ACAD[ÉE]MIQUE|CURSUS|SCOLARIT[ÉE]',
          'Formation'),
-        (r'(?:COMP[ÉE]TENCES?|SKILLS|COMPETENCIES|SAVOIR-FAIRE|TECHNIQUES|TECHNICAL SKILLS|HARD SKILLS|LANGUES?|LANGUAGES|INFORMATIQUE|OUTILS|TECHNOLOGIES|STACK TECHNIQUE)',
+        (r'COMP[ÉE]TENCES?|SKILLS|COMPETENCIES|SAVOIR-FAIRE|TECHNIQUES|TECHNICAL SKILLS|HARD SKILLS|LANGAGES|INFORMATIQUE|OUTILS|TECHNOLOGIES|STACK TECHNIQUE',
          'Compétences Techniques'),
-        (r'(?:LANGUES?|LANGUAGES|LANGAGES)',
+        (r'LANGUES?|LANGUAGES',
          'Langues'),
-        (r'(?:SOFT SKILLS|QUALIT[ÉE]S|QUALITIES|APTITUDES|COMP[ÉE]TENCES COMPORTEMENTALES|PERSONAL SKILLS|ATOUTS|SAVOIR-[ÊE]TRE|INTERPERSONAL)',
+        (r'SOFT SKILLS|QUALIT[ÉE]S|QUALITIES|APTITUDES|COMP[ÉE]TENCES COMPORTEMENTALES|PERSONAL SKILLS|ATOUTS|SAVOIR-[ÊE]TRE|INTERPERSONAL',
          'Soft Skills'),
-        (r'(?:CENTRES? D[’\']INT[ÉE]R[ÊE]TS?|LOISIRS|HOBBIES|INTERESTS|PASSIONS|ACTIVIT[ÉE]S|EXTRA-CURRICULAR|B[ÉE]N[ÉE]VOLAT|VOLUNTEER)',
+        (r'CENTRES? D[’\']INT[ÉE]R[ÊE]TS?|LOISIRS|HOBBIES|INTERESTS|PASSIONS|ACTIVIT[ÉE]S|EXTRA-CURRICULAR|B[ÉE]N[ÉE]VOLAT|VOLUNTEER',
          'Centres d\'Intérêt'),
-        (r'(?:PROJETS?|PROJECTS|R[ÉE]ALISATIONS?|ACHIEVEMENTS|PORTFOLIO)',
+        (r'PROJETS?|PROJECTS|R[ÉE]ALISATIONS?|ACHIEVEMENTS|PORTFOLIO',
          'Projets'),
-        (r'(?:PROFIL|PROFILE|R[ÉE]SUM[ÉE]|SUMMARY|OBJECTIF|OBJECTIVE|[ÀA] PROPOS|ABOUT ME|PR[ÉE]SENTATION|INTRODUCTION)',
+        (r'PROFILE?|R[ÉE]SUM[ÉE]|SUMMARY|OBJECTIF|OBJECTIVE|[ÀA] PROPOS|ABOUT ME|PR[ÉE]SENTATION|INTRODUCTION',
          'Profil'),
-        (r'(?:CERTIFICATIONS?|CERTIFICATES|HABILITATIONS?|LICENCES?)',
+        (r'CERTIFICATIONS?|CERTIFICATES|HABILITATIONS?',
          'Certifications'),
     ]
+]
 
-    # On cherche chaque section dans le texte
+# Ce qui peut compléter un titre écrit en minuscules : « Formation académique »,
+# « Langues et loisirs ». Tout autre mot indique une phrase du CV.
+_TITLE_ENDING = re.compile(
+    r"(?:[\s&/,:—–-]|(?:et|and|cl[ée]s?|key|professionnel\w*|professional|acad[ée]mi\w*"
+    r"|universitaires?|scolaires?|personnel\w*|techni\w+|informatiques?|linguistiques?"
+    r"|principa\w+|transversa\w+|humaines?|m[ée]tiers?|obtenue?s|r[ée]alis[ée]e?s"
+    r"|[ée]trang[èe]res|stages?|dipl[ôo]mes?|formations?|certifications?|langues?"
+    r"|loisirs|projets?|outils|exp[ée]riences?|comp[ée]tences?|background|history)(?!\w))*",
+    re.IGNORECASE,
+)
+
+
+def _section_title(line: str, max_length: int = 60) -> Optional[Tuple[str, bool]]:
+    """
+    Si la ligne est un titre de section, retourne (nom de la section, vrai si la
+    ligne contient plus que le mot-clé). Sinon, retourne None.
+
+    « Formation », « COMPÉTENCES CLÉS » et « LANGUES : ARABE, FRANÇAIS » sont des
+    titres. « Formation des utilisateurs à l'outil » et « Technologies : React »
+    sont du contenu, même si elles commencent par un mot-clé.
+    """
+    line = line.strip()
+    if len(line) > max_length or not line[:1].isupper():
+        return None
+    candidates = [
+        (match.end(), display_name)
+        for pattern, display_name in _SECTION_TITLES
+        if (match := pattern.match(line))
+    ]
+    if not candidates:
+        return None
+    end, display_name = max(candidates)  # le mot-clé le plus long est le plus précis
+    rest = line[end:]
+    if not (_looks_like_header(line.split(':')[0]) or _TITLE_ENDING.fullmatch(rest)):
+        return None
+    return display_name, any(ch.isalnum() for ch in rest)
+
+
+def _identify_sections(text: str) -> List[tuple]:
+    """
+    Découpe un CV selon ses titres de section, sans perdre de texte.
+    Retourne une liste de tuples (titre_section, contenu_section), vide si
+    aucun titre n'est reconnu.
+    """
+    # Ce qui précède le premier titre : nom, poste, coordonnées.
+    sections: List[Tuple[str, List[str]]] = [('En-tête', [])]
+
+    for line in text.split('\n'):
+        if re.fullmatch(r'## Page \d+', line.strip()):
+            continue
+        title = _section_title(line)
+        if title is None:
+            sections[-1][1].append(line)
+            continue
+        display_name, has_more_text = title
+        # La ligne du titre est gardée dès qu'elle dit plus que le mot-clé.
+        sections.append((display_name, [line] if has_more_text else []))
+
+    if len(sections) == 1:
+        return []
+
     found: List[tuple] = []
-    remaining = text
-
-    # Approche : on cherche tous les titres de section et leur position.
-    # Un mot-clé n'est retenu comme titre que s'il ouvre une ligne courte :
-    # cela évite de découper « Master Informatique » ou « 3 ans d'expérience »
-    # rencontrés au milieu du contenu.
-    matches = []
-    for pattern, display_name in section_patterns:
-        for match in re.finditer(pattern, remaining, re.IGNORECASE):
-            if _is_probable_header(remaining, match.start()):
-                matches.append((match.start(), match.end(), display_name))
-
-    # Trie par position dans le texte
-    matches.sort(key=lambda x: x[0])
-
-    # Découpe le texte entre les sections
-    for i, (start, end, display_name) in enumerate(matches):
-        section_start = _skip_header_residue(remaining, end)
-        section_end = matches[i + 1][0] if i + 1 < len(matches) else len(remaining)
-        body = remaining[section_start:section_end].strip()
-
-        # Nettoie le début (supprime ':', tirets, espaces)
-        body = re.sub(r'^[\s:—\-–]+', '', body)
-
+    for display_name, lines in sections:
+        body = re.sub(r'^[\s:—\-–]+', '', '\n'.join(lines).strip())
         if body:
             found.append((display_name, body))
-
     return found
-
-
-def _skip_header_residue(text: str, match_end: int) -> int:
-    """
-    Si le reste de la ligne après le mot-clé n'est que la fin du titre
-    (ex. « PROFESSIONNELLE » après « EXPÉRIENCE »), le contenu de la section
-    commence à la ligne suivante. S'il contient du vrai texte (minuscules),
-    on le conserve.
-    """
-    line_end = text.find('\n', match_end)
-    if line_end == -1:
-        line_end = len(text)
-    residue = text[match_end:line_end]
-    lowercase_count = sum(1 for ch in residue if ch.isalpha() and ch.islower())
-    return line_end if lowercase_count < 3 else match_end
-
-
-def _is_probable_header(text: str, match_start: int, max_line_length: int = 60) -> bool:
-    """
-    Vrai si le mot-clé trouvé à `match_start` ressemble à un titre de section :
-    en début de ligne (hors espaces) et sur une ligne courte.
-    """
-    line_start = text.rfind('\n', 0, match_start) + 1
-    if text[line_start:match_start].strip():
-        return False
-    line_end = text.find('\n', match_start)
-    if line_end == -1:
-        line_end = len(text)
-    return len(text[line_start:line_end].strip()) <= max_line_length
 
 
 def process_cv_pdf(file_path: str) -> Dict[str, str]:

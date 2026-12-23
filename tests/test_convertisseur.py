@@ -64,3 +64,76 @@ def test_process_cv_pdf_rejects_non_pdf(tmp_path):
     txt.write_text("pas un pdf", encoding="utf-8")
     with pytest.raises(ValueError):
         convertisseur.process_cv_pdf(str(txt))
+
+
+CV_AVEC_EN_TETE = (
+    "## Page 1\n\n"
+    "Sarah Martin\n"
+    "Développeuse Full-Stack\n"
+    "sarah.martin@example.com | 0600000000 | Rabat.\n"
+    "FORMATION\n"
+    "Diplôme d'ingénieur, 2025.\n"
+    "Licence en Informatique, 2022.\n"
+    "COMPÉTENCES\n"
+    "Python, SQL"
+)
+
+
+def test_convert_to_markdown_keeps_the_cv_header():
+    markdown = convertisseur.convert_to_markdown(CV_AVEC_EN_TETE, "cv.pdf")["markdown"]
+    for expected in (
+        "Sarah Martin",
+        "Développeuse Full-Stack",
+        "sarah.martin@example.com",
+        "0600000000",
+        "Rabat",
+    ):
+        assert expected in markdown
+
+
+def test_degrees_stay_in_education_section():
+    sections = dict(convertisseur._identify_sections(CV_AVEC_EN_TETE))
+    assert "Diplôme d'ingénieur, 2025." in sections["Formation"]
+    assert "Licence en Informatique, 2022." in sections["Formation"]
+    assert "Certifications" not in sections
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "LANGUES : ARABE, FRANÇAIS",
+        "OUTILS : SQL, AWS, GIT",
+        "Projet Alpha, application mobile",
+        "COMPÉTENCES CLÉS",
+    ],
+)
+def test_text_on_a_title_line_is_never_lost(line):
+    markdown = convertisseur.convert_to_markdown(f"{line}\nDétail.", "cv.pdf")["markdown"]
+    assert line in markdown
+    assert "Détail." in markdown
+
+
+def test_sentences_starting_with_a_keyword_do_not_open_a_section():
+    text = (
+        "EXPÉRIENCE\n"
+        "Formation des utilisateurs à l'outil.\n"
+        "Présentation des résultats au client.\n"
+        "Technologies : React, Node."
+    )
+    sections = convertisseur._identify_sections(text)
+    assert [title for title, _ in sections] == ["Expérience Professionnelle"]
+
+
+def test_mixed_case_titles_are_detected_after_cleaning():
+    text = "Sara Exemple\nFormation académique\nMaster IA\nLangues\nArabe, français"
+    sections = dict(convertisseur._identify_sections(convertisseur._clean_page_text(text)))
+    assert sections["En-tête"] == "Sara Exemple"
+    assert "Master IA" in sections["Formation"]
+    assert sections["Langues"] == "Arabe, français"
+
+
+def test_page_break_does_not_split_a_section():
+    text = "## Page 1\n\nEXPÉRIENCE\nStage chez ACME.\n\n## Page 2\n\nSuite du stage."
+    sections = dict(convertisseur._identify_sections(text))
+    assert "Suite du stage." in sections["Expérience Professionnelle"]
+    assert "## Page" not in sections["Expérience Professionnelle"]
